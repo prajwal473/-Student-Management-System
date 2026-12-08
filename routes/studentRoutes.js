@@ -1,4 +1,5 @@
 const express = require('express');
+const authenticateToken = require('../middleware/authenticateToken');
 const {
   getAllStudents,
   createStudent,
@@ -17,6 +18,9 @@ const {
 } = require('../middleware/validateStudent');
 
 const router = express.Router();
+
+// Protect all student endpoints with JWT authentication
+router.use(authenticateToken);
 
 router
   .route('/')

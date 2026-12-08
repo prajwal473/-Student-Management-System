@@ -374,6 +374,7 @@ const validateStudentQuery = (req, res, next) => {
 
 module.exports = {
   EDITABLE_FIELDS,
+  requireNonEmptyBody,
   validateObjectId,
   validateStudentQuery,
   createStudentRules,

@@ -4,23 +4,36 @@ const dns = require('dns');
 const { describe, it, before, after } = require('node:test');
 const assert = require('node:assert/strict');
 const mongoose = require('mongoose');
+const jwt = require('jsonwebtoken');
+const bcrypt = require('bcryptjs');
 
 const { app } = require('../server');
+const { getJwtConfig } = require('../config/jwt');
 const Student = require('../models/Student');
+const User = require('../models/User');
 
 describe('Student Management REST API (B3)', () => {
   let server;
   let baseUrl;
+  let authToken;
   const createdIds = [];
+  const createdUserIds = [];
   const runId = Date.now();
 
   const requestJson = async (path, options = {}) => {
+    const { auth = true, headers = {}, ...fetchOptions } = options;
+    const requestHeaders = {
+      'Content-Type': 'application/json',
+      ...headers,
+    };
+
+    if (auth && authToken && !requestHeaders.Authorization) {
+      requestHeaders.Authorization = `Bearer ${authToken}`;
+    }
+
     const response = await fetch(`${baseUrl}${path}`, {
-      headers: {
-        'Content-Type': 'application/json',
-        ...(options.headers || {}),
-      },
-      ...options,
+      ...fetchOptions,
+      headers: requestHeaders,
     });
     const body = await response.json();
     return { status: response.status, body };
@@ -28,13 +41,14 @@ describe('Student Management REST API (B3)', () => {
 
   before(async () => {
     assert.ok(process.env.MONGO_URI, 'MONGO_URI must be set in .env to run integration tests');
+    getJwtConfig();
 
     dns.setServers(['8.8.8.8', '1.1.1.1']);
     await mongoose.connect(process.env.MONGO_URI, {
       dbName: 'student_management_test',
       serverSelectionTimeoutMS: 10000,
     });
-    await Student.init();
+    await Promise.all([Student.init(), User.init()]);
 
     await new Promise((resolve) => {
       server = app.listen(0, () => {
@@ -43,12 +57,31 @@ describe('Student Management REST API (B3)', () => {
         resolve();
       });
     });
+
+    // Seed an authenticated test user so B3/B4 regression tests exercise protected routes
+    const authRes = await requestJson('/api/auth/register', {
+      auth: false,
+      method: 'POST',
+      body: JSON.stringify({
+        name: `Test Runner ${runId}`,
+        email: `runner.${runId}@example.com`,
+        password: 'RunnerPassword123',
+      }),
+    });
+    assert.equal(authRes.status, 201);
+    authToken = authRes.body.token;
+    createdUserIds.push(authRes.body.user._id);
   });
 
   after(async () => {
     try {
-      if (createdIds.length > 0 && mongoose.connection.readyState === 1) {
-        await Student.deleteMany({ _id: { $in: createdIds } });
+      if (mongoose.connection.readyState === 1) {
+        if (createdIds.length > 0) {
+          await Student.deleteMany({ _id: { $in: createdIds } });
+        }
+        if (createdUserIds.length > 0) {
+          await User.deleteMany({ _id: { $in: createdUserIds } });
+        }
       }
     } finally {
       if (server) {
@@ -60,8 +93,8 @@ describe('Student Management REST API (B3)', () => {
     }
   });
 
-  it('GET /health preserves B1 health check endpoint', async () => {
-    const { status, body } = await requestJson('/health');
+  it('GET /health preserves B1 health check endpoint without authentication', async () => {
+    const { status, body } = await requestJson('/health', { auth: false });
     assert.equal(status, 200);
     assert.deepEqual(body, { status: 'ok' });
   });
@@ -454,6 +487,218 @@ describe('Student Management REST API (B3)', () => {
         const res = await requestJson(path);
         assert.equal(res.status, 400, `Expected 400 for ${path}, got ${res.status}`);
         assert.equal(res.body.status, 'error');
+      }
+    });
+  });
+
+  describe('JWT Authentication (B5)', () => {
+    const authEmail = `admin.${runId}@example.com`;
+    const authPassword = 'StrongPassword123';
+    let registeredUserId;
+    let loginToken;
+
+    it('POST /api/auth/register creates a user, hashes password in MongoDB, and never returns password hash', async () => {
+      const res = await requestJson('/api/auth/register', {
+        auth: false,
+        method: 'POST',
+        body: JSON.stringify({
+          name: 'Student Admin',
+          email: `Admin.${runId}@Example.com`,
+          password: authPassword,
+        }),
+      });
+
+      assert.equal(res.status, 201);
+      assert.equal(res.body.status, 'success');
+      assert.ok(typeof res.body.token === 'string' && res.body.token.length > 0);
+      assert.ok(res.body.user && res.body.user._id);
+      registeredUserId = res.body.user._id;
+      createdUserIds.push(registeredUserId);
+
+      assert.equal(res.body.user.name, 'Student Admin');
+      assert.equal(res.body.user.email, authEmail);
+      assert.equal(Object.prototype.hasOwnProperty.call(res.body.user, 'password'), false);
+      assert.equal(JSON.stringify(res.body).includes('$2'), false);
+
+      // Verify password is stored hashed in MongoDB
+      const storedUser = await User.findById(registeredUserId).select('+password');
+      assert.ok(storedUser);
+      assert.notEqual(storedUser.password, authPassword);
+      assert.ok(storedUser.password.startsWith('$2'));
+      const hashMatches = await bcrypt.compare(authPassword, storedUser.password);
+      assert.equal(hashMatches, true);
+    });
+
+    it('POST /api/auth/register rejects duplicate email (409), missing fields, invalid email, and short password (400)', async () => {
+      const dupRes = await requestJson('/api/auth/register', {
+        auth: false,
+        method: 'POST',
+        body: JSON.stringify({
+          name: 'Duplicate Admin',
+          email: authEmail,
+          password: authPassword,
+        }),
+      });
+      if (dupRes.body?.user?._id) createdUserIds.push(dupRes.body.user._id);
+      assert.equal(dupRes.status, 409);
+      assert.equal(dupRes.body.status, 'error');
+
+      const invalidPayloads = [
+        {},
+        { email: `missing.name.${runId}@example.com`, password: authPassword },
+        { name: 'Missing Email', password: authPassword },
+        { name: 'Missing Password', email: `missing.pw.${runId}@example.com` },
+        { name: 'Bad Email', email: 'not-an-email', password: authPassword },
+        { name: 'Short Pw', email: `short.${runId}@example.com`, password: 'short' },
+      ];
+
+      for (const payload of invalidPayloads) {
+        const res = await requestJson('/api/auth/register', {
+          auth: false,
+          method: 'POST',
+          body: JSON.stringify(payload),
+        });
+        if (res.body?.user?._id) createdUserIds.push(res.body.user._id);
+        assert.equal(res.status, 400);
+        assert.equal(res.body.status, 'error');
+      }
+    });
+
+    it('POST /api/auth/login verifies credentials, returns verifiable JWT, and rejects invalid credentials generically', async () => {
+      const loginRes = await requestJson('/api/auth/login', {
+        auth: false,
+        method: 'POST',
+        body: JSON.stringify({
+          email: authEmail,
+          password: authPassword,
+        }),
+      });
+
+      assert.equal(loginRes.status, 200);
+      assert.equal(loginRes.body.status, 'success');
+      assert.ok(typeof loginRes.body.token === 'string' && loginRes.body.token.length > 0);
+      assert.equal(loginRes.body.user._id, registeredUserId);
+      assert.equal(Object.prototype.hasOwnProperty.call(loginRes.body.user, 'password'), false);
+      loginToken = loginRes.body.token;
+
+      const decoded = jwt.verify(loginToken, process.env.JWT_SECRET);
+      assert.equal(decoded.sub, registeredUserId);
+      assert.equal(decoded.email, authEmail);
+
+      // Incorrect password and unknown email must return HTTP 401 with identical generic message
+      const wrongPassRes = await requestJson('/api/auth/login', {
+        auth: false,
+        method: 'POST',
+        body: JSON.stringify({
+          email: authEmail,
+          password: 'WrongPassword123',
+        }),
+      });
+      assert.equal(wrongPassRes.status, 401);
+      assert.equal(wrongPassRes.body.status, 'error');
+
+      const unknownEmailRes = await requestJson('/api/auth/login', {
+        auth: false,
+        method: 'POST',
+        body: JSON.stringify({
+          email: `unknown.${runId}@example.com`,
+          password: authPassword,
+        }),
+      });
+      assert.equal(unknownEmailRes.status, 401);
+      assert.equal(unknownEmailRes.body.message, wrongPassRes.body.message);
+
+      // Missing login fields
+      const missingLoginFields = [
+        {},
+        { email: authEmail },
+        { password: authPassword },
+      ];
+      for (const payload of missingLoginFields) {
+        const res = await requestJson('/api/auth/login', {
+          auth: false,
+          method: 'POST',
+          body: JSON.stringify(payload),
+        });
+        assert.equal(res.status, 400);
+      }
+    });
+
+    it('rejects unauthenticated requests across all six protected student endpoints with HTTP 401', async () => {
+      const sampleId = new mongoose.Types.ObjectId().toString();
+      const endpoints = [
+        { method: 'GET', path: '/api/students' },
+        { method: 'POST', path: '/api/students', body: { name: 'Unauth Student' } },
+        { method: 'GET', path: `/api/students/${sampleId}` },
+        {
+          method: 'PUT',
+          path: `/api/students/${sampleId}`,
+          body: { name: 'Unauth', rollNumber: 'U1', email: 'u1@example.com' },
+        },
+        { method: 'PATCH', path: `/api/students/${sampleId}`, body: { name: 'Unauth' } },
+        { method: 'DELETE', path: `/api/students/${sampleId}` },
+      ];
+
+      for (const endpoint of endpoints) {
+        const res = await requestJson(endpoint.path, {
+          auth: false,
+          method: endpoint.method,
+          ...(endpoint.body ? { body: JSON.stringify(endpoint.body) } : {}),
+        });
+        assert.equal(
+          res.status,
+          401,
+          `Expected 401 for unauthenticated ${endpoint.method} ${endpoint.path}, got ${res.status}`
+        );
+        assert.equal(res.body.status, 'error');
+      }
+    });
+
+    it('enforces valid Bearer JWT in middleware (valid, malformed, wrong secret, expired, wrong scheme)', async () => {
+      // Valid token from login
+      const validRes = await requestJson('/api/students', {
+        auth: false,
+        headers: { Authorization: `Bearer ${loginToken}` },
+      });
+      assert.equal(validRes.status, 200);
+
+      const wrongSecretToken = jwt.sign({ sub: registeredUserId }, 'wrong_secret_for_testing_12345');
+      const expiredToken = jwt.sign({ sub: registeredUserId }, process.env.JWT_SECRET, {
+        expiresIn: '-1s',
+      });
+
+      const invalidAuthHeaders = [
+        'Bearer',
+        'Bearer not-a-valid-jwt',
+        `Token ${loginToken}`,
+        `Basic ${loginToken}`,
+        `Bearer ${wrongSecretToken}`,
+        `Bearer ${expiredToken}`,
+      ];
+
+      for (const headerValue of invalidAuthHeaders) {
+        const res = await requestJson('/api/students', {
+          auth: false,
+          headers: { Authorization: headerValue },
+        });
+        assert.equal(res.status, 401, `Expected 401 for header "${headerValue}", got ${res.status}`);
+        assert.equal(res.body.status, 'error');
+      }
+    });
+
+    it('fails safely when JWT_SECRET is missing or uses an unsafe placeholder', () => {
+      const originalSecret = process.env.JWT_SECRET;
+      try {
+        delete process.env.JWT_SECRET;
+        assert.throws(() => getJwtConfig(), { statusCode: 500 });
+
+        process.env.JWT_SECRET = 'your_secret_key';
+        assert.throws(() => getJwtConfig(), { statusCode: 500 });
+
+        process.env.JWT_SECRET = 'short';
+        assert.throws(() => getJwtConfig(), { statusCode: 500 });
+      } finally {
+        process.env.JWT_SECRET = originalSecret;
       }
     });
   });

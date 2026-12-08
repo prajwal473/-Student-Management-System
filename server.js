@@ -4,6 +4,8 @@ require('dotenv').config();
 const express = require('express');
 const cors = require('cors');
 const connectDB = require('./config/db');
+const { getJwtConfig } = require('./config/jwt');
+const authRoutes = require('./routes/authRoutes');
 const studentRoutes = require('./routes/studentRoutes');
 
 const app = express();
@@ -25,7 +27,8 @@ app.get('/health', (req, res) => {
   res.status(200).json({ status: 'ok' });
 });
 
-// Mount Student CRUD API routes
+// Mount authentication routes (public) and protected student CRUD routes
+app.use('/api/auth', authRoutes);
 app.use('/api/students', studentRoutes);
 
 /**
@@ -95,6 +98,9 @@ app.use((err, req, res, next) => {
  */
 const startServer = async () => {
   try {
+    // Validate JWT configuration before accepting requests
+    getJwtConfig();
+
     await connectDB();
 
     const server = app.listen(PORT);
