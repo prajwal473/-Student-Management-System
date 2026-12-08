@@ -1,6 +1,5 @@
 require('dotenv').config();
 
-const dns = require('dns');
 const { describe, it, before, after } = require('node:test');
 const assert = require('node:assert/strict');
 const mongoose = require('mongoose');
@@ -8,6 +7,7 @@ const jwt = require('jsonwebtoken');
 const bcrypt = require('bcryptjs');
 
 const { app, createApp } = require('../server');
+const connectDB = require('../config/db');
 const { getJwtConfig } = require('../config/jwt');
 const Student = require('../models/Student');
 const User = require('../models/User');
@@ -43,7 +43,7 @@ describe('Student Management REST API (B3)', () => {
     assert.ok(process.env.MONGO_URI, 'MONGO_URI must be set in .env to run integration tests');
     getJwtConfig();
 
-    dns.setServers(['8.8.8.8', '1.1.1.1']);
+    connectDB.configureDnsForPlatform();
     await mongoose.connect(process.env.MONGO_URI, {
       dbName: 'student_management_test',
       serverSelectionTimeoutMS: 10000,
@@ -884,6 +884,27 @@ describe('Student Management REST API (B3)', () => {
       } finally {
         await new Promise((resolve) => isolatedServer.close(resolve));
       }
+    });
+
+    it('applies custom DNS servers only on Windows (win32) and leaves Linux/Render default DNS untouched', () => {
+      let calledWith = null;
+      const mockDns = {
+        setServers: (servers) => {
+          calledWith = servers;
+        },
+      };
+
+      const linuxApplied = connectDB.configureDnsForPlatform('linux', mockDns);
+      assert.equal(linuxApplied, false);
+      assert.equal(calledWith, null);
+
+      const darwinApplied = connectDB.configureDnsForPlatform('darwin', mockDns);
+      assert.equal(darwinApplied, false);
+      assert.equal(calledWith, null);
+
+      const winApplied = connectDB.configureDnsForPlatform('win32', mockDns);
+      assert.equal(winApplied, true);
+      assert.deepEqual(calledWith, ['8.8.8.8', '1.1.1.1']);
     });
   });
 });
