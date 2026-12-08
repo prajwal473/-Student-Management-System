@@ -7,7 +7,7 @@ const mongoose = require('mongoose');
 const jwt = require('jsonwebtoken');
 const bcrypt = require('bcryptjs');
 
-const { app } = require('../server');
+const { app, createApp } = require('../server');
 const { getJwtConfig } = require('../config/jwt');
 const Student = require('../models/Student');
 const User = require('../models/User');
@@ -699,6 +699,190 @@ describe('Student Management REST API (B3)', () => {
         assert.throws(() => getJwtConfig(), { statusCode: 500 });
       } finally {
         process.env.JWT_SECRET = originalSecret;
+      }
+    });
+  });
+
+  describe('Security Layers (B6)', () => {
+    it('sets Helmet security headers and removes X-Powered-By', async () => {
+      const response = await fetch(`${baseUrl}/health`);
+      assert.equal(response.status, 200);
+      assert.equal(response.headers.get('x-powered-by'), null);
+      assert.ok(response.headers.get('content-security-policy'));
+      assert.equal(response.headers.get('x-content-type-options'), 'nosniff');
+      assert.ok(response.headers.get('x-frame-options'));
+      assert.ok(response.headers.get('referrer-policy'));
+    });
+
+    it('enforces origin-restricted CORS and handles OPTIONS preflight', async () => {
+      const allowedRes = await fetch(`${baseUrl}/health`, {
+        headers: { Origin: 'http://localhost:5173' },
+      });
+      assert.equal(allowedRes.status, 200);
+      assert.equal(allowedRes.headers.get('access-control-allow-origin'), 'http://localhost:5173');
+
+      const disallowedRes = await fetch(`${baseUrl}/health`, {
+        headers: { Origin: 'https://evil.example.com' },
+      });
+      assert.equal(disallowedRes.status, 200);
+      assert.equal(disallowedRes.headers.get('access-control-allow-origin'), null);
+
+      const preflightRes = await fetch(`${baseUrl}/api/students`, {
+        method: 'OPTIONS',
+        headers: {
+          Origin: 'http://localhost:5173',
+          'Access-Control-Request-Method': 'POST',
+          'Access-Control-Request-Headers': 'Authorization, Content-Type',
+        },
+      });
+      assert.equal(preflightRes.status, 204);
+      assert.equal(preflightRes.headers.get('access-control-allow-origin'), 'http://localhost:5173');
+      const allowMethods = preflightRes.headers.get('access-control-allow-methods') || '';
+      const allowHeaders = preflightRes.headers.get('access-control-allow-headers') || '';
+      assert.ok(allowMethods.includes('POST'));
+      assert.ok(allowHeaders.includes('Authorization'));
+      assert.ok(allowHeaders.includes('Content-Type'));
+    });
+
+    it('rejects oversized payloads with HTTP 413 and malformed JSON with HTTP 400', async () => {
+      const largeName = 'A'.repeat(20 * 1024);
+      const oversizedRes = await requestJson('/api/students', {
+        method: 'POST',
+        body: JSON.stringify({ name: largeName }),
+      });
+      assert.equal(oversizedRes.status, 413);
+      assert.equal(oversizedRes.body.status, 'error');
+
+      const malformedRes = await fetch(`${baseUrl}/api/students`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${authToken}`,
+        },
+        body: '{"name": "Broken JSON"',
+      });
+      const malformedBody = await malformedRes.json();
+      assert.equal(malformedRes.status, 400);
+      assert.equal(malformedBody.status, 'error');
+    });
+
+    it('blocks NoSQL operator injection and unexpected array/object types while keeping safe search working', async () => {
+      const loginOperatorRes = await requestJson('/api/auth/login', {
+        auth: false,
+        method: 'POST',
+        body: JSON.stringify({
+          email: { $ne: null },
+          password: { $gt: '' },
+        }),
+      });
+      assert.equal(loginOperatorRes.status, 400);
+
+      const loginArrayRes = await requestJson('/api/auth/login', {
+        auth: false,
+        method: 'POST',
+        body: JSON.stringify({
+          email: [`runner.${runId}@example.com`],
+          password: 'RunnerPassword123',
+        }),
+      });
+      assert.equal(loginArrayRes.status, 400);
+
+      const studentBodyOperatorRes = await requestJson('/api/students', {
+        method: 'POST',
+        body: JSON.stringify({
+          name: 'Injected',
+          marks: [{ subject: { $where: '1' }, score: 90 }],
+        }),
+      });
+      assert.equal(studentBodyOperatorRes.status, 400);
+
+      const studentArrayNameRes = await requestJson('/api/students', {
+        method: 'POST',
+        body: JSON.stringify({
+          name: ['ArrayName'],
+        }),
+      });
+      assert.equal(studentArrayNameRes.status, 400);
+
+      const queryInjectionPaths = [
+        '/api/students?name[$ne]=null',
+        '/api/students?email[$gt]=',
+        '/api/students?$where=sleep(1)',
+      ];
+      for (const path of queryInjectionPaths) {
+        const res = await requestJson(path);
+        assert.equal(res.status, 400, `Expected 400 for ${path}, got ${res.status}`);
+      }
+
+      // Safe search containing $ literal as text must remain functional
+      const safeSearchRes = await requestJson(`/api/students?search=${encodeURIComponent('price$100')}`);
+      assert.equal(safeSearchRes.status, 200);
+      assert.equal(safeSearchRes.body.status, 'success');
+    });
+
+    it('enforces general API and strict authentication rate limits with 429 while keeping /health available', async () => {
+      const isolatedApp = createApp({
+        apiRateLimit: { windowMs: 60000, limit: 6 },
+        authRateLimit: { windowMs: 60000, limit: 2 },
+      });
+
+      const isolatedServer = await new Promise((resolve) => {
+        const srv = isolatedApp.listen(0, () => resolve(srv));
+      });
+
+      try {
+        const { port } = isolatedServer.address();
+        const isolatedUrl = `http://127.0.0.1:${port}`;
+
+        // 2 login attempts allowed, 3rd rejected with 429
+        for (let i = 0; i < 2; i += 1) {
+          const res = await fetch(`${isolatedUrl}/api/auth/login`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ email: 'nobody@example.com', password: 'WrongPassword123' }),
+          });
+          assert.equal(res.status, 401);
+          assert.ok(res.headers.get('ratelimit-limit'));
+        }
+
+        const login429 = await fetch(`${isolatedUrl}/api/auth/login`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ email: 'nobody@example.com', password: 'WrongPassword123' }),
+        });
+        const login429Body = await login429.json();
+        assert.equal(login429.status, 429);
+        assert.equal(login429Body.status, 'error');
+
+        // Register limiter is independent and blocks on 3rd attempt
+        for (let i = 0; i < 2; i += 1) {
+          const res = await fetch(`${isolatedUrl}/api/auth/register`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ name: 'Bad', email: 'bad', password: 'short' }),
+          });
+          assert.equal(res.status, 400);
+        }
+
+        const reg429 = await fetch(`${isolatedUrl}/api/auth/register`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ name: 'Bad', email: 'bad', password: 'short' }),
+        });
+        assert.equal(reg429.status, 429);
+
+        // 6th general /api request was already consumed above; 7th /api/students request triggers general API 429
+        const api429 = await fetch(`${isolatedUrl}/api/students`);
+        const api429Body = await api429.json();
+        assert.equal(api429.status, 429);
+        assert.equal(api429Body.status, 'error');
+
+        // /health must remain unaffected even after /api rate limit is exhausted
+        const healthRes = await fetch(`${isolatedUrl}/health`);
+        assert.equal(healthRes.status, 200);
+        assert.deepEqual(await healthRes.json(), { status: 'ok' });
+      } finally {
+        await new Promise((resolve) => isolatedServer.close(resolve));
       }
     });
   });
